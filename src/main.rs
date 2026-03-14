@@ -46,13 +46,11 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> anyhow::Result<()> {
   loop {
-    if !app.frozen {
-      // Drain output from child processes
-      app.drain_output();
+    // Drain output from child processes
+    app.drain_output();
 
-      // Draw UI
-      terminal.draw(|f| ui::draw(f, app))?;
-    }
+    // Draw UI
+    terminal.draw(|f| ui::draw(f, app))?;
 
     // Exit once quit requested and all processes have exited
     if app.should_quit && app.all_stopped() {
@@ -62,9 +60,13 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, ap
     // Poll for events with a short timeout (~16ms for ~60fps)
     if event::poll(Duration::from_millis(16))? {
       match event::read()? {
-        Event::Key(key) if !app.should_quit => match (key.code, key.modifiers) {
+        Event::Key(key) => match (key.code, key.modifiers) {
           (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-            app.request_quit();
+            if app.should_quit {
+              app.force_quit();
+            } else {
+              app.request_quit();
+            }
           }
           (KeyCode::Up | KeyCode::Char('k'), _) => {
             app.move_up();
@@ -72,24 +74,17 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, ap
           (KeyCode::Down | KeyCode::Char('j'), _) => {
             app.move_down();
           }
-          (KeyCode::Char(' ') | KeyCode::Enter, _) => {
+          (KeyCode::Char(' ') | KeyCode::Enter, _) if !app.should_quit => {
             app.toggle_selected();
           }
-          (KeyCode::Char('f'), _) => {
-            app.frozen = !app.frozen;
+          (KeyCode::Char('f'), _) if !app.should_quit => {
+            app.toggle_freeze();
           }
           (KeyCode::Char('z'), _) => {
             app.fullscreen = !app.fullscreen;
           }
-          (KeyCode::Char('c'), _) => {
+          (KeyCode::Char('c'), _) if !app.should_quit => {
             app.clear_selected_output();
-          }
-          _ => {}
-        },
-        // During quit: second q/Ctrl+C force-kills all
-        Event::Key(key) if app.should_quit => match (key.code, key.modifiers) {
-          (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-            app.force_quit();
           }
           _ => {}
         },

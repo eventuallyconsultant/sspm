@@ -32,6 +32,7 @@ pub struct App {
   pub should_quit: bool,
   pub log_scroll: usize,
   pub frozen: bool,
+  pub frozen_log: Option<Vec<String>>,
   pub fullscreen: bool,
 }
 
@@ -52,7 +53,7 @@ impl App {
       processes.push(ProcessEntry { key: key.clone(), def, checked, status: ProcessStatus::Stopped, handle: None, stopping_pid: None, last_exit_code: None });
     }
 
-    Ok(Self { processes, selected: 0, output_buffers, output_tx, output_rx, should_quit: false, log_scroll: 0, frozen: false, fullscreen: false })
+    Ok(Self { processes, selected: 0, output_buffers, output_tx, output_rx, should_quit: false, log_scroll: 0, frozen: false, frozen_log: None, fullscreen: false })
   }
 
   fn start_process(&mut self, idx: usize) {
@@ -133,6 +134,7 @@ impl App {
     if self.selected > 0 {
       self.selected -= 1;
       self.log_scroll = 0;
+      self.refresh_frozen_log();
     }
   }
 
@@ -140,6 +142,15 @@ impl App {
     if self.selected + 1 < self.processes.len() {
       self.selected += 1;
       self.log_scroll = 0;
+      self.refresh_frozen_log();
+    }
+  }
+
+  fn refresh_frozen_log(&mut self) {
+    if self.frozen {
+      if let Some(key) = self.selected_key() {
+        self.frozen_log = self.output_buffers.get(key).map(|buf| buf.iter().cloned().collect());
+      }
     }
   }
 
@@ -149,6 +160,22 @@ impl App {
 
   pub fn scroll_logs_down(&mut self) {
     self.log_scroll = self.log_scroll.saturating_sub(3);
+  }
+
+  pub fn toggle_freeze(&mut self) {
+    if self.frozen {
+      // Unfreeze: discard snapshot
+      self.frozen = false;
+      self.frozen_log = None;
+    } else {
+      // Freeze: snapshot current log
+      self.frozen = true;
+      if let Some(key) = self.selected_key() {
+        if let Some(buf) = self.output_buffers.get(key) {
+          self.frozen_log = Some(buf.iter().cloned().collect());
+        }
+      }
+    }
   }
 
   pub fn clear_selected_output(&mut self) {
@@ -228,6 +255,8 @@ impl App {
   /// Send SIGTERM to all running processes and mark them as Stopping.
   pub fn request_quit(&mut self) {
     self.should_quit = true;
+    self.frozen = false;
+    self.frozen_log = None;
     for entry in &mut self.processes {
       if entry.status == ProcessStatus::Running {
         if let Some(ref handle) = entry.handle {

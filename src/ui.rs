@@ -66,14 +66,21 @@ pub fn draw(f: &mut Frame, app: &App) {
   // Output pane (right side or fullscreen)
   let (title, output_lines) = if let Some(key) = app.selected_key() {
     let name = app.processes.iter().find(|e| e.key == key).map(|e| e.def.display_name(&e.key)).unwrap_or(key);
-    let lines = app
-      .output_buffers
-      .get(key)
-      .map(|buf| {
-        let raw = buf.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
-        raw.into_text().map(|t| t.lines).unwrap_or_default()
-      })
-      .unwrap_or_default();
+    let lines = if let Some(ref snapshot) = app.frozen_log {
+      // Frozen: show snapshot
+      let raw = snapshot.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+      raw.into_text().map(|t| t.lines).unwrap_or_default()
+    } else {
+      // Live: show current buffer
+      app
+        .output_buffers
+        .get(key)
+        .map(|buf| {
+          let raw = buf.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+          raw.into_text().map(|t| t.lines).unwrap_or_default()
+        })
+        .unwrap_or_default()
+    };
     let freeze_hint = if app.frozen { " [FROZEN] " } else { " (f to freeze — c to clear — z to zoom) " };
     (format!(" Output ({}) —{}", name, freeze_hint), lines)
   } else {
