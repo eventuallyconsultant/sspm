@@ -32,6 +32,7 @@ pub struct App {
   pub should_quit: bool,
   pub log_scroll: usize,
   pub frozen: bool,
+  pub fullscreen: bool,
 }
 
 impl App {
@@ -51,7 +52,7 @@ impl App {
       processes.push(ProcessEntry { key: key.clone(), def, checked, status: ProcessStatus::Stopped, handle: None, stopping_pid: None, last_exit_code: None });
     }
 
-    Ok(Self { processes, selected: 0, output_buffers, output_tx, output_rx, should_quit: false, log_scroll: 0, frozen: false })
+    Ok(Self { processes, selected: 0, output_buffers, output_tx, output_rx, should_quit: false, log_scroll: 0, frozen: false, fullscreen: false })
   }
 
   fn start_process(&mut self, idx: usize) {

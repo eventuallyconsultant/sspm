@@ -84,6 +84,7 @@ light = ["api"]
 | `Space` / `Enter`  | Toggle process (start / stop / force-kill)      |
 | `c`                | Clear output of selected process               |
 | `f`                | Freeze/unfreeze display (for text selection)   |
+| `z`                | Zoom: toggle fullscreen on the output pane     |
 | `Scroll`           | Scroll log output                              |
 | `q` / `Ctrl+C`     | Quit (SIGTERM all, then exit when all stopped) |
 | `q` / `Ctrl+C` x2  | Force quit (SIGKILL all)                       |

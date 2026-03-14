@@ -78,6 +78,9 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, ap
           (KeyCode::Char('f'), _) => {
             app.frozen = !app.frozen;
           }
+          (KeyCode::Char('z'), _) => {
+            app.fullscreen = !app.fullscreen;
+          }
           (KeyCode::Char('c'), _) => {
             app.clear_selected_output();
           }
