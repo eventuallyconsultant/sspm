@@ -14,6 +14,8 @@ A lightweight TUI process manager for local development. Define your services in
 - **Scrollable logs** — mouse wheel to scroll, per-process output buffers
 - **Freeze mode** — pause rendering to select and copy text
 
+![SSPM screen capture](./SSPM.png)
+
 ## Install
 
 ```sh
