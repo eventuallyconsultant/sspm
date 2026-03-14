@@ -1,6 +1,7 @@
 # sspm — Stupid Simple Process Manager
 
-A lightweight TUI process manager for local development. Define your services in a TOML file, group them into profiles, and manage them interactively.
+A lightweight TUI process manager for local development. 
+Define your services and apps in a TOML file, group them into profiles, and manage them interactively.
 
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange)
 
