@@ -7,10 +7,10 @@ edition = "2024"
 ratatui = "0.30"
 crossterm = "0.29"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 indexmap = { version = "2.13.0", features = ["serde"] }
-ansi-to-tui = "8.0"
+ansi-to-tui = "9"
 libc = "0.2.183"
