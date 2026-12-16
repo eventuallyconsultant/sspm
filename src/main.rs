@@ -17,6 +17,9 @@ mod ui;
 const MAX_DRAIN_PER_FRAME: usize = 256;
 /// Tick for polling child exit status (try_wait / group liveness).
 const POLL_TICK: Duration = Duration::from_millis(16);
+/// Capacity of the output channel. If a process floods faster than the UI
+/// drains, reader tasks count dropped lines instead of growing memory.
+const CHANNEL_CAPACITY: usize = 8192;
 
 #[derive(Parser)]
 #[command(name = "sspm", about = "Stupid Simple Process Manager")]
@@ -31,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
   let profile = cli.profile.as_deref().unwrap_or("default");
 
   let config = config::Config::load("sspm.toml")?;
-  let (output_tx, output_rx) = mpsc::unbounded_channel();
+  let (output_tx, output_rx) = mpsc::channel(CHANNEL_CAPACITY);
   let mut app = App::new(&config, profile, output_tx)?;
 
   // Start processes that are checked by the profile
@@ -54,11 +57,12 @@ async fn main() -> anyhow::Result<()> {
   result
 }
 
-async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App, mut output_rx: mpsc::UnboundedReceiver<OutputLine>) -> anyhow::Result<()> {
+async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App, mut output_rx: mpsc::Receiver<OutputLine>) -> anyhow::Result<()> {
   let mut events = EventStream::new();
   loop {
     // Drain pending process output (bounded per iteration)
     app.drain_from(&mut output_rx, MAX_DRAIN_PER_FRAME);
+    app.collect_drops();
 
     // Redraw only when something changed since the last frame
     if app.dirty {

@@ -2,7 +2,9 @@ use crate::config::{Config, ProcessDef};
 use crate::process::{OutputLine, ProcessHandle, is_group_alive};
 use ansi_to_tui::IntoText as _;
 use ratatui::text::Line;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 const MAX_OUTPUT_LINES: usize = 1000;
@@ -49,8 +51,11 @@ pub struct ProcessEntry {
 pub struct App {
   pub processes: Vec<ProcessEntry>,
   pub selected: usize,
-  pub output_buffers: HashMap<String, OutputBuffer>,
-  pub output_tx: mpsc::UnboundedSender<OutputLine>,
+  /// One buffer per process, indexed like `processes` (no hashing on the hot path).
+  pub output_buffers: Vec<OutputBuffer>,
+  pub output_tx: mpsc::Sender<OutputLine>,
+  /// Per-process counters of lines dropped because the channel was full.
+  pub dropped_counts: Vec<Arc<AtomicUsize>>,
   pub should_quit: bool,
   pub log_scroll: usize,
   pub frozen: bool,
@@ -61,42 +66,46 @@ pub struct App {
 }
 
 impl App {
-  pub fn new(config: &Config, profile: &str, output_tx: mpsc::UnboundedSender<OutputLine>) -> anyhow::Result<Self> {
+  pub fn new(config: &Config, profile: &str, output_tx: mpsc::Sender<OutputLine>) -> anyhow::Result<Self> {
     let active = config.profile_processes(profile)?;
     let keys = config.ordered_keys();
 
     let mut processes = Vec::new();
-    let mut output_buffers = HashMap::new();
+    let mut output_buffers = Vec::new();
+    let mut dropped_counts = Vec::new();
 
     for key in &keys {
       let def = config.processes[key].clone();
       let checked = active.contains(key);
-      output_buffers.insert(key.clone(), OutputBuffer::default());
+      output_buffers.push(OutputBuffer::default());
+      dropped_counts.push(Arc::new(AtomicUsize::new(0)));
       processes.push(ProcessEntry { key: key.clone(), def, checked, status: ProcessStatus::Stopped, handle: None, stopping_pid: None, last_exit_code: None });
     }
 
-    Ok(Self { processes, selected: 0, output_buffers, output_tx, should_quit: false, log_scroll: 0, frozen: false, frozen_log: None, fullscreen: false, dirty: true })
+    Ok(Self { processes, selected: 0, output_buffers, output_tx, dropped_counts, should_quit: false, log_scroll: 0, frozen: false, frozen_log: None, fullscreen: false, dirty: true })
   }
 
-  fn push_line(&mut self, key: &str, line: String) {
-    push_str(self.output_buffers.entry(key.to_string()).or_default(), line);
+  fn push_line_at(&mut self, idx: usize, line: String) {
+    if let Some(buf) = self.output_buffers.get_mut(idx) {
+      push_str(buf, line);
+    }
   }
 
   fn start_process(&mut self, idx: usize) {
     self.processes[idx].last_exit_code = None;
-    let key = self.processes[idx].key.clone();
     let command = self.processes[idx].def.command.clone();
-    match ProcessHandle::spawn(&key, &command, self.output_tx.clone()) {
+    match ProcessHandle::spawn(idx, &command, self.output_tx.clone(), self.dropped_counts[idx].clone()) {
       Ok(handle) => {
         self.processes[idx].handle = Some(handle);
         self.processes[idx].status = ProcessStatus::Running;
-        self.push_line(&key, format!("--- Started: {} ---", command));
+        self.push_line_at(idx, format!("--- Started: {} ---", command));
       }
       Err(e) => {
         self.processes[idx].status = ProcessStatus::Failed;
-        self.push_line(&key, format!("--- Failed to start: {} ---", e));
+        self.push_line_at(idx, format!("--- Failed to start: {} ---", e));
       }
     }
+    self.dirty = true;
   }
 
   /// Start all processes that are checked but not running.
@@ -128,8 +137,7 @@ impl App {
           handle.signal_term();
         }
         self.processes[idx].status = ProcessStatus::Stopping;
-        let key = self.processes[idx].key.clone();
-        self.push_line(&key, "--- Stopping... ---".to_string());
+        self.push_line_at(idx, "--- Stopping... ---".to_string());
       }
       ProcessStatus::Stopping => {
         // Stopping → force kill (handle or orphaned group)
@@ -138,8 +146,7 @@ impl App {
         } else if let Some(pid) = self.processes[idx].stopping_pid {
           unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
         }
-        let key = self.processes[idx].key.clone();
-        self.push_line(&key, "--- Force killing... ---".to_string());
+        self.push_line_at(idx, "--- Force killing... ---".to_string());
       }
       ProcessStatus::Stopped | ProcessStatus::Failed => {
         if !self.processes[idx].checked {
@@ -170,8 +177,8 @@ impl App {
 
   fn refresh_frozen_log(&mut self) {
     if self.frozen {
-      if let Some(key) = self.selected_key() {
-        self.frozen_log = self.output_buffers.get(key).map(|buf| buf.lines.iter().cloned().collect());
+      if let Some(buf) = self.output_buffers.get(self.selected) {
+        self.frozen_log = Some(buf.lines.iter().cloned().collect());
       }
     }
   }
@@ -195,34 +202,30 @@ impl App {
     } else {
       // Freeze: snapshot current log (already parsed — no re-parse at render)
       self.frozen = true;
-      if let Some(key) = self.selected_key() {
-        if let Some(buf) = self.output_buffers.get(key) {
-          self.frozen_log = Some(buf.lines.iter().cloned().collect());
-        }
+      if let Some(buf) = self.output_buffers.get(self.selected) {
+        self.frozen_log = Some(buf.lines.iter().cloned().collect());
       }
     }
   }
 
   pub fn clear_selected_output(&mut self) {
-    if let Some(key) = self.selected_key().map(str::to_owned) {
-      if let Some(buf) = self.output_buffers.get_mut(&key) {
-        buf.lines.clear();
-      }
-      self.log_scroll = 0;
-      self.dirty = true;
+    if let Some(buf) = self.output_buffers.get_mut(self.selected) {
+      buf.lines.clear();
     }
+    self.log_scroll = 0;
+    self.dirty = true;
   }
 
   /// Push one output line received from a process reader into its buffer.
   pub fn push_output_line(&mut self, msg: OutputLine) {
-    push_str(self.output_buffers.entry(msg.process_key).or_default(), msg.line);
+    self.push_line_at(msg.process_index, msg.line);
     self.dirty = true;
   }
 
   /// Drain up to `max` pending output lines from the channel.
   /// Bounded so a flooding process can never starve the UI loop.
   /// Returns the number of lines drained.
-  pub fn drain_from(&mut self, rx: &mut mpsc::UnboundedReceiver<OutputLine>, max: usize) -> usize {
+  pub fn drain_from(&mut self, rx: &mut mpsc::Receiver<OutputLine>, max: usize) -> usize {
     let mut n = 0;
     while n < max {
       match rx.try_recv() {
@@ -236,10 +239,21 @@ impl App {
     n
   }
 
+  /// Fold per-process drop counters into "… N lines dropped …" log lines.
+  pub fn collect_drops(&mut self) {
+    for idx in 0..self.dropped_counts.len() {
+      let d = self.dropped_counts[idx].swap(0, Ordering::Relaxed);
+      if d > 0 {
+        self.push_line_at(idx, format!("--- {} output lines dropped (channel full) ---", d));
+        self.dirty = true;
+      }
+    }
+  }
+
   /// Poll child exit status and process-group liveness (cheap syscalls,
   /// called on a slow tick rather than every frame).
   pub fn poll_exits(&mut self) {
-    for entry in &mut self.processes {
+    for (idx, entry) in self.processes.iter_mut().enumerate() {
       if let Some(ref mut handle) = entry.handle {
         match handle.try_wait() {
           Ok(Some(status)) => {
@@ -255,12 +269,12 @@ impl App {
             } else if success {
               entry.status = ProcessStatus::Stopped;
               entry.last_exit_code = None;
-              push_str(self.output_buffers.entry(entry.key.clone()).or_default(), "--- Exited (0) ---".to_string());
+              push_str(&mut self.output_buffers[idx], "--- Exited (0) ---".to_string());
               self.dirty = true;
             } else {
               entry.status = ProcessStatus::Failed;
               entry.last_exit_code = code;
-              push_str(self.output_buffers.entry(entry.key.clone()).or_default(), format!("--- Failed (exit {}) ---", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())));
+              push_str(&mut self.output_buffers[idx], format!("--- Failed (exit {}) ---", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())));
               self.dirty = true;
             }
           }
@@ -276,16 +290,11 @@ impl App {
           entry.status = ProcessStatus::Stopped;
           entry.checked = false;
           entry.last_exit_code = None;
-          push_str(self.output_buffers.entry(entry.key.clone()).or_default(), "--- Stopped ---".to_string());
+          push_str(&mut self.output_buffers[idx], "--- Stopped ---".to_string());
           self.dirty = true;
         }
       }
     }
-  }
-
-  /// Get the key of the currently selected process.
-  pub fn selected_key(&self) -> Option<&str> {
-    self.processes.get(self.selected).map(|e| e.key.as_str())
   }
 
   /// Send SIGTERM to all running processes and mark them as Stopping.
@@ -327,26 +336,25 @@ mod tests {
   use crate::config::{Config, ProcessDef};
   use indexmap::IndexMap;
   use ratatui::style::Color;
+  use std::time::Duration;
 
-  fn test_app() -> (App, mpsc::UnboundedReceiver<OutputLine>) {
+  fn test_config(command: &str) -> Config {
     let mut processes = IndexMap::new();
-    processes.insert("p".to_string(), ProcessDef { name: None, command: "true".to_string() });
-    let config = Config { profiles: HashMap::new(), processes };
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let app = App::new(&config, "default", tx).unwrap();
-    (app, rx)
+    processes.insert("p".to_string(), ProcessDef { name: None, command: command.to_string() });
+    Config { profiles: Default::default(), processes }
   }
 
   #[test]
   fn drain_parses_ansi_once_and_truncates() {
-    let (mut app, mut rx) = test_app();
     let total = MAX_OUTPUT_LINES + 50;
+    let (tx, mut rx) = mpsc::channel(total + 10);
+    let mut app = App::new(&test_config("true"), "default", tx.clone()).unwrap();
     for i in 0..total {
-      app.output_tx.send(OutputLine { process_key: "p".to_string(), line: format!("\x1b[31mline {}\x1b[0m", i) }).unwrap();
+      tx.try_send(OutputLine { process_index: 0, line: format!("\x1b[31mline {}\x1b[0m", i) }).unwrap();
     }
     app.drain_from(&mut rx, usize::MAX);
 
-    let buf = app.output_buffers.get("p").unwrap();
+    let buf = &app.output_buffers[0];
     assert_eq!(buf.lines.len(), MAX_OUTPUT_LINES);
     assert_eq!(buf.version, total as u64);
     // Oldest lines were truncated: first remaining line is "line 50"
@@ -354,5 +362,34 @@ mod tests {
     assert!(first.spans.iter().any(|s| s.content.contains("line 50")));
     // ANSI was parsed at ingestion: red foreground span present
     assert!(first.spans.iter().any(|s| s.style.fg == Some(Color::Red)));
+  }
+
+  /// A flooding process must not starve the loop nor grow memory unbounded:
+  /// the bounded channel drops lines (counted) and the buffer stays capped.
+  #[tokio::test]
+  async fn flood_is_bounded_and_counted() {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let mut app = App::new(&test_config("while true; do echo flood-line; done"), "default", tx).unwrap();
+    app.start_process(0);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut drained = 0;
+    for _ in 0..100 {
+      drained += app.drain_from(&mut rx, 256);
+      app.collect_drops();
+    }
+    assert!(drained > 0);
+    assert!(app.output_buffers[0].lines.len() <= MAX_OUTPUT_LINES);
+    // The flooder produced far more than the channel capacity: drops were counted
+    let drop_line = app.output_buffers[0].lines.iter().any(|l| l.spans.iter().any(|s| s.content.contains("lines dropped")));
+    assert!(drop_line, "expected a 'lines dropped' marker in the buffer");
+
+    // Cleanup: kill the process group
+    app.force_quit();
+    app.poll_exits();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    app.poll_exits();
+    assert!(app.all_stopped());
   }
 }

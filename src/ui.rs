@@ -78,7 +78,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let source_len = if app.frozen {
       app.frozen_log.as_ref().map(|s| s.len()).unwrap_or(0)
     } else {
-      app.output_buffers.get(&entry.key).map(|b| b.lines.len()).unwrap_or(0)
+      app.output_buffers.get(app.selected).map(|b| b.lines.len()).unwrap_or(0)
     };
     total = source_len;
     let max_scroll = total.saturating_sub(output_height);
@@ -94,7 +94,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else {
       app
         .output_buffers
-        .get(&entry.key)
+        .get(app.selected)
         .map(|b| b.lines.iter().skip(scroll_y).take(output_height).cloned().collect())
         .unwrap_or_default()
     };
