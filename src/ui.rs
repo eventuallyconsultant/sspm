@@ -1,4 +1,3 @@
-use ansi_to_tui::IntoText as _;
 use crate::app::{App, ProcessStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -63,45 +62,54 @@ pub fn draw(f: &mut Frame, app: &App) {
     chunks[1]
   };
 
-  // Output pane (right side or fullscreen)
-  let (title, output_lines) = if let Some(key) = app.selected_key() {
-    let name = app.processes.iter().find(|e| e.key == key).map(|e| e.def.display_name(&e.key)).unwrap_or(key);
-    let lines = if let Some(ref snapshot) = app.frozen_log {
-      // Frozen: show snapshot
-      let raw = snapshot.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
-      raw.into_text().map(|t| t.lines).unwrap_or_default()
+  // Output pane (right side or fullscreen).
+  // Lines are already parsed (see App::drain_output); we only clone the
+  // visible window instead of re-parsing the whole buffer every frame.
+  let output_height = output_area.height.saturating_sub(2) as usize; // minus borders
+  let mut total = 0usize;
+  let mut scroll_y = 0usize;
+
+  let (title, visible): (String, Vec<Line<'static>>) = if let Some(entry) = app.processes.get(app.selected) {
+    let name = entry.def.display_name(&entry.key);
+    let freeze_hint = if app.frozen { " [FROZEN] " } else { " (f to freeze — c to clear — z to zoom) " };
+    let title = format!(" Output ({}) —{}", name, freeze_hint);
+
+    // log_scroll=0 means tail (auto-follow)
+    let source_len = if app.frozen {
+      app.frozen_log.as_ref().map(|s| s.len()).unwrap_or(0)
     } else {
-      // Live: show current buffer
+      app.output_buffers.get(&entry.key).map(|b| b.lines.len()).unwrap_or(0)
+    };
+    total = source_len;
+    let max_scroll = total.saturating_sub(output_height);
+    let clamped_scroll = app.log_scroll.min(max_scroll);
+    scroll_y = max_scroll.saturating_sub(clamped_scroll);
+
+    let visible = if app.frozen {
+      app
+        .frozen_log
+        .as_ref()
+        .map(|s| s.iter().skip(scroll_y).take(output_height).cloned().collect())
+        .unwrap_or_default()
+    } else {
       app
         .output_buffers
-        .get(key)
-        .map(|buf| {
-          let raw = buf.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
-          raw.into_text().map(|t| t.lines).unwrap_or_default()
-        })
+        .get(&entry.key)
+        .map(|b| b.lines.iter().skip(scroll_y).take(output_height).cloned().collect())
         .unwrap_or_default()
     };
-    let freeze_hint = if app.frozen { " [FROZEN] " } else { " (f to freeze — c to clear — z to zoom) " };
-    (format!(" Output ({}) —{}", name, freeze_hint), lines)
+
+    (title, visible)
   } else {
     (" Output ".to_string(), vec![])
   };
 
-  // Scrollable log: log_scroll=0 means tail (auto-follow)
-  let output_height = output_area.height.saturating_sub(2) as usize; // minus borders
-  let total = output_lines.len();
-  let max_scroll = total.saturating_sub(output_height);
-  let clamped_scroll = app.log_scroll.min(max_scroll);
-  let scroll_y = max_scroll.saturating_sub(clamped_scroll);
-
-  let output = Paragraph::new(output_lines)
-    .block(Block::default().borders(Borders::ALL).title(title))
-    .scroll((scroll_y as u16, 0));
-
+  let output = Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title));
   f.render_widget(output, output_area);
 
   // Scrollbar for log pane
   if total > output_height {
+    let max_scroll = total.saturating_sub(output_height);
     let mut scrollbar_state = ScrollbarState::new(max_scroll).position(scroll_y);
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
     f.render_stateful_widget(scrollbar, output_area, &mut scrollbar_state);
