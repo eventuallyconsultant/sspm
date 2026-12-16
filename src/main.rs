@@ -16,7 +16,9 @@ mod ui;
 /// flooding process can never starve the UI loop.
 const MAX_DRAIN_PER_FRAME: usize = 256;
 /// Tick for polling child exit status (try_wait / group liveness).
-const POLL_TICK: Duration = Duration::from_millis(16);
+/// These are syscalls (waitpid WNOHANG, kill(2)); 100ms is plenty for a
+/// process manager UI and keeps the idle loop cheap.
+const POLL_TICK: Duration = Duration::from_millis(100);
 /// Capacity of the output channel. If a process floods faster than the UI
 /// drains, reader tasks count dropped lines instead of growing memory.
 const CHANNEL_CAPACITY: usize = 8192;
