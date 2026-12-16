@@ -33,4 +33,4 @@ command = "while true; do echo -e '\\033[31m[ERROR]\\033[0m Something broke | \\
 
 [processes.flooder]
 name = "Flooder"
-command = "while true; do echo \"$(date) - Flooding...\"; done"
+command = "while true; do echo \"$(date +\"%T.%N\") - Flooding...\"; done"

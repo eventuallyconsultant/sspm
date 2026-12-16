@@ -38,3 +38,28 @@ impl Config {
     self.processes.keys().cloned().collect()
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn ordered_keys_preserves_toml_declaration_order() {
+    let src = r#"
+[processes.zebra]
+command = "true"
+[processes.alpha]
+command = "true"
+[processes.mike]
+command = "true"
+"#;
+    let config: Config = toml::from_str(src).unwrap();
+    assert_eq!(config.ordered_keys(), vec!["zebra", "alpha", "mike"]);
+  }
+
+  #[test]
+  fn real_sspm_toml_order() {
+    let config = Config::load("sspm.toml").unwrap();
+    println!("ordered_keys = {:?}", config.ordered_keys());
+  }
+}
