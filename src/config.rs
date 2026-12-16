@@ -57,9 +57,25 @@ command = "true"
     assert_eq!(config.ordered_keys(), vec!["zebra", "alpha", "mike"]);
   }
 
+  /// The order returned for the real sspm.toml must match the order in which
+  /// [processes.<key>] headers appear in the raw file.
   #[test]
-  fn real_sspm_toml_order() {
+  fn real_sspm_toml_order_matches_declaration_order() {
+    let raw = std::fs::read_to_string("sspm.toml").unwrap();
+    let mut declared = Vec::new();
+    for line in raw.lines() {
+      let line = line.trim();
+      if let Some(rest) = line.strip_prefix('[') {
+        if let Some(header) = rest.split(']').next() {
+          let parts: Vec<&str> = header.split('.').collect();
+          if parts.len() == 2 && parts[0].trim() == "processes" {
+            declared.push(parts[1].trim().trim_matches('"').to_string());
+          }
+        }
+      }
+    }
+    assert!(!declared.is_empty());
     let config = Config::load("sspm.toml").unwrap();
-    println!("ordered_keys = {:?}", config.ordered_keys());
+    assert_eq!(config.ordered_keys(), declared);
   }
 }
