@@ -1,0 +1,4 @@
+[tools]
+"pypi:mistral-vibe" = "latest"
+"cargo:tokei" = "latest"
+just = "latest"
