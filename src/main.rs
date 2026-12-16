@@ -1,13 +1,22 @@
 use app::App;
 use clap::Parser;
-use crossterm::{ExecutableCommand, event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind}, terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode}};
+use crossterm::{ExecutableCommand, event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyModifiers, MouseEventKind}, terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode}};
+use futures::StreamExt;
+use process::OutputLine;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{io::stdout, time::Duration};
+use tokio::sync::mpsc;
 
 mod app;
 mod config;
 mod process;
 mod ui;
+
+/// Max output lines drained from the channel per loop iteration, so a
+/// flooding process can never starve the UI loop.
+const MAX_DRAIN_PER_FRAME: usize = 256;
+/// Tick for polling child exit status (try_wait / group liveness).
+const POLL_TICK: Duration = Duration::from_millis(16);
 
 #[derive(Parser)]
 #[command(name = "sspm", about = "Stupid Simple Process Manager")]
@@ -22,7 +31,8 @@ async fn main() -> anyhow::Result<()> {
   let profile = cli.profile.as_deref().unwrap_or("default");
 
   let config = config::Config::load("sspm.toml")?;
-  let mut app = App::new(&config, profile)?;
+  let (output_tx, output_rx) = mpsc::unbounded_channel();
+  let mut app = App::new(&config, profile, output_tx)?;
 
   // Start processes that are checked by the profile
   app.start_checked();
@@ -34,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
   let backend = CrosstermBackend::new(stdout());
   let mut terminal = Terminal::new(backend)?;
 
-  let result = run_loop(&mut terminal, &mut app).await;
+  let result = run_loop(&mut terminal, &mut app, output_rx).await;
 
   // Restore terminal
   stdout().execute(DisableMouseCapture)?;
@@ -44,57 +54,80 @@ async fn main() -> anyhow::Result<()> {
   result
 }
 
-async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> anyhow::Result<()> {
+async fn run_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App, mut output_rx: mpsc::UnboundedReceiver<OutputLine>) -> anyhow::Result<()> {
+  let mut events = EventStream::new();
   loop {
-    // Drain output from child processes
-    app.drain_output();
+    // Drain pending process output (bounded per iteration)
+    app.drain_from(&mut output_rx, MAX_DRAIN_PER_FRAME);
 
-    // Draw UI
-    terminal.draw(|f| ui::draw(f, app))?;
+    // Redraw only when something changed since the last frame
+    if app.dirty {
+      terminal.draw(|f| ui::draw(f, app))?;
+      app.dirty = false;
+    }
 
     // Exit once quit requested and all processes have exited
     if app.should_quit && app.all_stopped() {
       return Ok(());
     }
 
-    // Poll for events with a short timeout (~16ms for ~60fps)
-    if event::poll(Duration::from_millis(16))? {
-      match event::read()? {
-        Event::Key(key) => match (key.code, key.modifiers) {
-          (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-            if app.should_quit {
-              app.force_quit();
-            } else {
-              app.request_quit();
-            }
-          }
-          (KeyCode::Up | KeyCode::Char('k'), _) => {
-            app.move_up();
-          }
-          (KeyCode::Down | KeyCode::Char('j'), _) => {
-            app.move_down();
-          }
-          (KeyCode::Char(' ') | KeyCode::Enter, _) if !app.should_quit => {
-            app.toggle_selected();
-          }
-          (KeyCode::Char('f'), _) if !app.should_quit => {
-            app.toggle_freeze();
-          }
-          (KeyCode::Char('z'), _) => {
-            app.fullscreen = !app.fullscreen;
-          }
-          (KeyCode::Char('c'), _) if !app.should_quit => {
-            app.clear_selected_output();
-          }
-          _ => {}
-        },
-        Event::Mouse(mouse) => match mouse.kind {
-          MouseEventKind::ScrollUp => app.scroll_logs_up(),
-          MouseEventKind::ScrollDown => app.scroll_logs_down(),
-          _ => {}
-        },
-        _ => {}
+    // Wait for the next event: process output, terminal input, or the slow
+    // exit-poll tick. No busy loop, no fixed 16ms input latency.
+    tokio::select! {
+      msg = output_rx.recv() => {
+        if let Some(msg) = msg {
+          app.push_output_line(msg);
+        }
+      }
+      ev = events.next() => {
+        if let Some(Ok(ev)) = ev {
+          handle_event(app, ev);
+        }
+      }
+      _ = tokio::time::sleep(POLL_TICK) => {
+        app.poll_exits();
       }
     }
   }
+}
+
+fn handle_event(app: &mut App, ev: Event) {
+  match ev {
+    Event::Key(key) => match (key.code, key.modifiers) {
+      (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+        if app.should_quit {
+          app.force_quit();
+        } else {
+          app.request_quit();
+        }
+      }
+      (KeyCode::Up | KeyCode::Char('k'), _) => {
+        app.move_up();
+      }
+      (KeyCode::Down | KeyCode::Char('j'), _) => {
+        app.move_down();
+      }
+      (KeyCode::Char(' ') | KeyCode::Enter, _) if !app.should_quit => {
+        app.toggle_selected();
+      }
+      (KeyCode::Char('f'), _) if !app.should_quit => {
+        app.toggle_freeze();
+      }
+      (KeyCode::Char('z'), _) => {
+        app.fullscreen = !app.fullscreen;
+        app.dirty = true;
+      }
+      (KeyCode::Char('c'), _) if !app.should_quit => {
+        app.clear_selected_output();
+      }
+      _ => {}
+    },
+    Event::Mouse(mouse) => match mouse.kind {
+      MouseEventKind::ScrollUp => app.scroll_logs_up(),
+      MouseEventKind::ScrollDown => app.scroll_logs_down(),
+      _ => {}
+    },
+    _ => {}
+  }
+  app.dirty = true;
 }

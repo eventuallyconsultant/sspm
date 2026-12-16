@@ -51,20 +51,19 @@ pub struct App {
   pub selected: usize,
   pub output_buffers: HashMap<String, OutputBuffer>,
   pub output_tx: mpsc::UnboundedSender<OutputLine>,
-  pub output_rx: mpsc::UnboundedReceiver<OutputLine>,
   pub should_quit: bool,
   pub log_scroll: usize,
   pub frozen: bool,
   pub frozen_log: Option<Vec<Line<'static>>>,
   pub fullscreen: bool,
+  /// Set whenever state changed since the last render; the UI only redraws then.
+  pub dirty: bool,
 }
 
 impl App {
-  pub fn new(config: &Config, profile: &str) -> anyhow::Result<Self> {
+  pub fn new(config: &Config, profile: &str, output_tx: mpsc::UnboundedSender<OutputLine>) -> anyhow::Result<Self> {
     let active = config.profile_processes(profile)?;
     let keys = config.ordered_keys();
-
-    let (output_tx, output_rx) = mpsc::unbounded_channel();
 
     let mut processes = Vec::new();
     let mut output_buffers = HashMap::new();
@@ -76,7 +75,7 @@ impl App {
       processes.push(ProcessEntry { key: key.clone(), def, checked, status: ProcessStatus::Stopped, handle: None, stopping_pid: None, last_exit_code: None });
     }
 
-    Ok(Self { processes, selected: 0, output_buffers, output_tx, output_rx, should_quit: false, log_scroll: 0, frozen: false, frozen_log: None, fullscreen: false })
+    Ok(Self { processes, selected: 0, output_buffers, output_tx, should_quit: false, log_scroll: 0, frozen: false, frozen_log: None, fullscreen: false, dirty: true })
   }
 
   fn push_line(&mut self, key: &str, line: String) {
@@ -119,6 +118,7 @@ impl App {
     if self.processes.is_empty() {
       return;
     }
+    self.dirty = true;
 
     let idx = self.selected;
     match self.processes[idx].status {
@@ -155,6 +155,7 @@ impl App {
       self.selected -= 1;
       self.log_scroll = 0;
       self.refresh_frozen_log();
+      self.dirty = true;
     }
   }
 
@@ -163,6 +164,7 @@ impl App {
       self.selected += 1;
       self.log_scroll = 0;
       self.refresh_frozen_log();
+      self.dirty = true;
     }
   }
 
@@ -176,13 +178,16 @@ impl App {
 
   pub fn scroll_logs_up(&mut self) {
     self.log_scroll = self.log_scroll.saturating_add(3);
+    self.dirty = true;
   }
 
   pub fn scroll_logs_down(&mut self) {
     self.log_scroll = self.log_scroll.saturating_sub(3);
+    self.dirty = true;
   }
 
   pub fn toggle_freeze(&mut self) {
+    self.dirty = true;
     if self.frozen {
       // Unfreeze: discard snapshot
       self.frozen = false;
@@ -204,16 +209,36 @@ impl App {
         buf.lines.clear();
       }
       self.log_scroll = 0;
+      self.dirty = true;
     }
   }
 
-  /// Drain any pending output lines into buffers, and poll child exit status.
-  pub fn drain_output(&mut self) {
-    while let Ok(msg) = self.output_rx.try_recv() {
-      push_str(self.output_buffers.entry(msg.process_key).or_default(), msg.line);
-    }
+  /// Push one output line received from a process reader into its buffer.
+  pub fn push_output_line(&mut self, msg: OutputLine) {
+    push_str(self.output_buffers.entry(msg.process_key).or_default(), msg.line);
+    self.dirty = true;
+  }
 
-    // Poll running processes for exit
+  /// Drain up to `max` pending output lines from the channel.
+  /// Bounded so a flooding process can never starve the UI loop.
+  /// Returns the number of lines drained.
+  pub fn drain_from(&mut self, rx: &mut mpsc::UnboundedReceiver<OutputLine>, max: usize) -> usize {
+    let mut n = 0;
+    while n < max {
+      match rx.try_recv() {
+        Ok(msg) => {
+          self.push_output_line(msg);
+          n += 1;
+        }
+        Err(_) => break,
+      }
+    }
+    n
+  }
+
+  /// Poll child exit status and process-group liveness (cheap syscalls,
+  /// called on a slow tick rather than every frame).
+  pub fn poll_exits(&mut self) {
     for entry in &mut self.processes {
       if let Some(ref mut handle) = entry.handle {
         match handle.try_wait() {
@@ -231,10 +256,12 @@ impl App {
               entry.status = ProcessStatus::Stopped;
               entry.last_exit_code = None;
               push_str(self.output_buffers.entry(entry.key.clone()).or_default(), "--- Exited (0) ---".to_string());
+              self.dirty = true;
             } else {
               entry.status = ProcessStatus::Failed;
               entry.last_exit_code = code;
               push_str(self.output_buffers.entry(entry.key.clone()).or_default(), format!("--- Failed (exit {}) ---", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())));
+              self.dirty = true;
             }
           }
           Ok(None) => {} // still running
@@ -250,6 +277,7 @@ impl App {
           entry.checked = false;
           entry.last_exit_code = None;
           push_str(self.output_buffers.entry(entry.key.clone()).or_default(), "--- Stopped ---".to_string());
+          self.dirty = true;
         }
       }
     }
@@ -263,6 +291,7 @@ impl App {
   /// Send SIGTERM to all running processes and mark them as Stopping.
   pub fn request_quit(&mut self) {
     self.should_quit = true;
+    self.dirty = true;
     self.frozen = false;
     self.frozen_log = None;
     for entry in &mut self.processes {
@@ -299,21 +328,23 @@ mod tests {
   use indexmap::IndexMap;
   use ratatui::style::Color;
 
-  fn test_app() -> App {
+  fn test_app() -> (App, mpsc::UnboundedReceiver<OutputLine>) {
     let mut processes = IndexMap::new();
     processes.insert("p".to_string(), ProcessDef { name: None, command: "true".to_string() });
     let config = Config { profiles: HashMap::new(), processes };
-    App::new(&config, "default").unwrap()
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let app = App::new(&config, "default", tx).unwrap();
+    (app, rx)
   }
 
   #[test]
   fn drain_parses_ansi_once_and_truncates() {
-    let mut app = test_app();
+    let (mut app, mut rx) = test_app();
     let total = MAX_OUTPUT_LINES + 50;
     for i in 0..total {
       app.output_tx.send(OutputLine { process_key: "p".to_string(), line: format!("\x1b[31mline {}\x1b[0m", i) }).unwrap();
     }
-    app.drain_output();
+    app.drain_from(&mut rx, usize::MAX);
 
     let buf = app.output_buffers.get("p").unwrap();
     assert_eq!(buf.lines.len(), MAX_OUTPUT_LINES);
