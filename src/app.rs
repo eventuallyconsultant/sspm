@@ -38,6 +38,13 @@ fn push_str(buf: &mut OutputBuffer, line: String) {
   }
 }
 
+/// Immutable snapshot of a process log taken when freezing. Shared via Arc
+/// so switching the selection while frozen is O(1) (no re-clone, no re-parse).
+pub struct FrozenSnap {
+  pub version: u64,
+  pub lines: Arc<Vec<Line<'static>>>,
+}
+
 pub struct ProcessEntry {
   pub key: String,
   pub def: ProcessDef,
@@ -59,7 +66,8 @@ pub struct App {
   pub should_quit: bool,
   pub log_scroll: usize,
   pub frozen: bool,
-  pub frozen_log: Option<Vec<Line<'static>>>,
+  /// Per-process frozen snapshots, indexed like `processes`.
+  pub frozen_snaps: Vec<Option<FrozenSnap>>,
   pub fullscreen: bool,
   /// Set whenever state changed since the last render; the UI only redraws then.
   pub dirty: bool,
@@ -73,16 +81,18 @@ impl App {
     let mut processes = Vec::new();
     let mut output_buffers = Vec::new();
     let mut dropped_counts = Vec::new();
+    let mut frozen_snaps = Vec::new();
 
     for key in &keys {
       let def = config.processes[key].clone();
       let checked = active.contains(key);
       output_buffers.push(OutputBuffer::default());
       dropped_counts.push(Arc::new(AtomicUsize::new(0)));
+      frozen_snaps.push(None);
       processes.push(ProcessEntry { key: key.clone(), def, checked, status: ProcessStatus::Stopped, handle: None, stopping_pid: None, last_exit_code: None });
     }
 
-    Ok(Self { processes, selected: 0, output_buffers, output_tx, dropped_counts, should_quit: false, log_scroll: 0, frozen: false, frozen_log: None, fullscreen: false, dirty: true })
+    Ok(Self { processes, selected: 0, output_buffers, output_tx, dropped_counts, should_quit: false, log_scroll: 0, frozen: false, frozen_snaps, fullscreen: false, dirty: true })
   }
 
   fn push_line_at(&mut self, idx: usize, line: String) {
@@ -161,7 +171,7 @@ impl App {
     if self.selected > 0 {
       self.selected -= 1;
       self.log_scroll = 0;
-      self.refresh_frozen_log();
+      self.ensure_frozen_snap();
       self.dirty = true;
     }
   }
@@ -170,15 +180,25 @@ impl App {
     if self.selected + 1 < self.processes.len() {
       self.selected += 1;
       self.log_scroll = 0;
-      self.refresh_frozen_log();
+      self.ensure_frozen_snap();
       self.dirty = true;
     }
   }
 
-  fn refresh_frozen_log(&mut self) {
-    if self.frozen {
-      if let Some(buf) = self.output_buffers.get(self.selected) {
-        self.frozen_log = Some(buf.lines.iter().cloned().collect());
+  /// Make sure the selected process has an up-to-date frozen snapshot.
+  /// Re-snapshots only when the underlying buffer version changed.
+  fn ensure_frozen_snap(&mut self) {
+    if !self.frozen {
+      return;
+    }
+    let idx = self.selected;
+    if let Some(buf) = self.output_buffers.get(idx) {
+      let stale = match &self.frozen_snaps[idx] {
+        Some(snap) => snap.version != buf.version,
+        None => true,
+      };
+      if stale {
+        self.frozen_snaps[idx] = Some(FrozenSnap { version: buf.version, lines: Arc::new(buf.lines.iter().cloned().collect()) });
       }
     }
   }
@@ -196,15 +216,15 @@ impl App {
   pub fn toggle_freeze(&mut self) {
     self.dirty = true;
     if self.frozen {
-      // Unfreeze: discard snapshot
+      // Unfreeze: discard snapshots
       self.frozen = false;
-      self.frozen_log = None;
+      for snap in &mut self.frozen_snaps {
+        *snap = None;
+      }
     } else {
       // Freeze: snapshot current log (already parsed — no re-parse at render)
       self.frozen = true;
-      if let Some(buf) = self.output_buffers.get(self.selected) {
-        self.frozen_log = Some(buf.lines.iter().cloned().collect());
-      }
+      self.ensure_frozen_snap();
     }
   }
 
@@ -302,7 +322,9 @@ impl App {
     self.should_quit = true;
     self.dirty = true;
     self.frozen = false;
-    self.frozen_log = None;
+    for snap in &mut self.frozen_snaps {
+      *snap = None;
+    }
     for entry in &mut self.processes {
       if entry.status == ProcessStatus::Running {
         if let Some(ref handle) = entry.handle {

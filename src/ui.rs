@@ -76,7 +76,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     // log_scroll=0 means tail (auto-follow)
     let source_len = if app.frozen {
-      app.frozen_log.as_ref().map(|s| s.len()).unwrap_or(0)
+      app.frozen_snaps.get(app.selected).and_then(|s| s.as_ref()).map(|s| s.lines.len()).unwrap_or(0)
     } else {
       app.output_buffers.get(app.selected).map(|b| b.lines.len()).unwrap_or(0)
     };
@@ -87,9 +87,10 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let visible = if app.frozen {
       app
-        .frozen_log
-        .as_ref()
-        .map(|s| s.iter().skip(scroll_y).take(output_height).cloned().collect())
+        .frozen_snaps
+        .get(app.selected)
+        .and_then(|s| s.as_ref())
+        .map(|s| s.lines.iter().skip(scroll_y).take(output_height).cloned().collect())
         .unwrap_or_default()
     } else {
       app
